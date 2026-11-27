@@ -1,0 +1,206 @@
+# OxiDNS 纯分流配置示例
+# 职责：仅替代 MosDNS 做 geo 分流 + 加密出口；广告过滤全部由前端 AdGuardHome 承担
+# 监听 :6553（前端 AGH 上游指向此处），管理 :9199
+# 职责：仅做 geo 分流 + 加密出口，广告过滤交给前端 AdGuardHome
+
+runtime:
+  worker_threads: 4
+api:
+  http:
+    listen: 0.0.0.0:9199
+    auth:
+      type: basic
+      username: ${OXIDNS_ADMIN_USER}
+      password: ${OXIDNS_ADMIN_PASS}
+    webui:
+      root: /etc/oxidns/webui
+      index: index.html
+log:
+  level: info
+  file: ./logs/oxidns.log
+  rotation:
+    type: daily
+    max_files: 7
+network:
+  outbound:
+    default: direct
+    profiles:
+      direct:
+        resolver:
+          nameservers:
+            - addr: 223.5.5.5:53
+            - addr: 114.114.114.114:53
+          ip_version: 4
+          timeout: 4s
+plugins:
+  # ===== 观测（metrics + query_recorder）=====
+  - tag: metrics_main
+    type: metrics_collector
+    args:
+      name: oxidns
+  - tag: recorder_main
+    type: query_recorder
+    args:
+      path: ./query-recorder.sqlite
+      queue_size: 8192
+      batch_size: 256
+      flush_interval_ms: 200
+      memory_tail: 1024
+      retention_days: 7
+
+  # ===== geo 数据源（仅分流用，与广告无关）=====
+  - tag: geosite_cn
+    type: geosite
+    args:
+      file: ./rules/geosite.dat
+      selectors:
+        - cn
+  - tag: geosite_non_cn
+    type: geosite
+    args:
+      file: ./rules/geosite.dat
+      selectors:
+        - geolocation-!cn
+  - tag: geoip_cn
+    type: geoip
+    args:
+      file: ./rules/geoip.dat
+      selectors:
+        - cn
+
+  # ===== geo 规则自动更新（每周）=====
+  - tag: geo_rules_download
+    type: download
+    args:
+      timeout: 180s
+      startup_if_missing: false
+      downloads:
+        - url: https://testingcf.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat
+          dir: ./rules
+          filename: geosite.dat
+        - url: https://testingcf.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat
+          dir: ./rules
+          filename: geoip.dat
+  - tag: geo_rules_reload
+    type: reload_provider
+    args:
+      - $geosite_cn
+      - $geosite_non_cn
+      - $geoip_cn
+  - tag: geo_rules_refresh_seq
+    type: sequence
+    args:
+      - exec: $geo_rules_download
+      - exec: $geo_rules_reload
+  - tag: rules_cron
+    type: cron
+    args:
+      timezone: Asia/Shanghai
+      jobs:
+        - name: weekly_geo_update
+          interval: 168h
+          executors:
+            - $geo_rules_refresh_seq
+
+  # ===== 缓存 =====
+  - tag: cache_main
+    type: cache
+    args:
+      size: 16384
+      short_circuit: true
+      lazy_cache_ttl: 120
+      cache_negative: true
+      max_negative_ttl: 300
+      dump_file: ./dns_cache.dump
+      dump_interval: 600
+
+  # ===== 上游 =====
+  - tag: forward_cn
+    type: forward
+    args:
+      concurrent: 2
+      response_selection: balanced
+      upstreams:
+        - tag: alidns_udp
+          addr: udp://223.5.5.5:53
+          timeout: 3s
+        - tag: dnspod_udp
+          addr: udp://119.29.29.29:53
+          timeout: 3s
+        - tag: alidns_backup
+          addr: udp://223.6.6.6:53
+          timeout: 3s
+  - tag: forward_remote_doh
+    type: forward
+    args:
+      concurrent: 2
+      response_selection: balanced
+      upstreams:
+        - tag: cloudflare_doh
+          addr: https://cloudflare-dns.com/dns-query
+          dial_addr: 1.1.1.1
+          socks5: "127.0.0.1:7890"
+          min_conns: 2
+          idle_timeout: 60
+          timeout: 4s
+        - tag: google_doh
+          addr: https://dns.google/dns-query
+          dial_addr: 8.8.8.8
+          socks5: "127.0.0.1:7890"
+          min_conns: 1
+          idle_timeout: 60
+          timeout: 4s
+  - tag: forward_remote_gw
+    type: forward
+    args:
+      upstreams:
+        - tag: router_gw
+          addr: udp://192.168.1.1:53
+          timeout: 3s
+  - tag: forward_remote
+    type: fallback
+    args:
+      primary: forward_remote_doh
+      secondary: forward_remote_gw
+      threshold: 400
+      always_standby: false
+
+  # ===== 分流引擎（国内直连 / 国外加密 / 防污染回退）=====
+  - tag: seq_resolve
+    type: sequence
+    args:
+      - matches: qname $geosite_cn
+        exec: $forward_cn
+      - matches: has_resp
+        exec: return
+      - matches: qname $geosite_non_cn
+        exec: $forward_remote
+      - matches: has_resp
+        exec: return
+      - exec: $forward_cn
+      - matches:
+          - has_wanted_ans
+          - resp_ip $geoip_cn
+        exec: return
+      - exec: drop_resp
+      - exec: $forward_remote
+
+  - tag: seq_main
+    type: sequence
+    args:
+      - exec: $metrics_main
+      - exec: $recorder_main
+      - exec: $cache_main
+      - exec: jump seq_resolve
+
+  # ===== 监听：6553，AGH 上游指向此处 =====
+  - tag: udp_lan
+    type: udp_server
+    args:
+      entry: seq_main
+      listen: 0.0.0.0:6553
+  - tag: tcp_lan
+    type: tcp_server
+    args:
+      entry: seq_main
+      listen: 0.0.0.0:6553

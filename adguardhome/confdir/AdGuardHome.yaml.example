@@ -1,0 +1,81 @@
+# AdGuardHome 精简配置示例（双层 DNS 架构的前端）
+# 使用前请先用 AGH 安装向导生成含 bcrypt 密码哈希的完整配置，
+# 再把下面 dns 段的关键项合并进去；或参考本示例手工填写。
+#
+# 本示例只保留架构必需项：DNS 监听 :53、上游指向后级 OxiDNS(:6553)、
+# 两个通用过滤订阅。生产环境请按实际需求补充 rewrites / 客户端规则等。
+
+http:
+  address: 0.0.0.0:3444        # AGH Web 管理端口
+  session_ttl: 30d
+
+dns:
+  bind_hosts:
+    - 0.0.0.0
+  port: 53                      # 客户端 DNS 入口
+  upstream_mode: parallel
+  bootstrap_dns:
+    - 223.5.5.5
+  upstream_dns:
+    - 127.0.0.1:6553            # 关键：指向后级 OxiDNS 的分流端口
+  fallback_dns:
+    - 127.0.0.1:6553
+  # 可选：缓存与乐观应答（按喜好开启）
+  # cache_enabled: false
+  # cache_optimistic: true
+  aaaa_disabled: true
+  refuse_any: true
+  hostsfile_enabled: true
+  edns_client_subnet:
+    enabled: false
+
+# users 段由 AGH 安装向导生成，勿手工写明文密码，示例：
+# users:
+#   - name: admin
+#     password: <bcrypt-hash-generated-by-agh>
+
+querylog:
+  enabled: true
+  interval: 1d
+  size_memory: 1000
+  file_enabled: true
+
+statistics:
+  enabled: true
+  interval: 1d
+
+filters:
+  - enabled: true
+    url: https://anti-ad.net/adguard.txt
+    name: anti-AD
+  - enabled: true
+    url: https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt
+    name: AdGuard DNS filter
+
+filtering:
+  filtering_enabled: true
+  rewrites_enabled: true
+  blocked_services:
+    ids: []
+  # rewrites 示例（按需添加，勿写入真实内网/公网资产）：
+  # rewrites:
+  #   - domain: router.lan
+  #     answer: 192.168.1.1
+  #     enabled: true
+
+dhcp:
+  enabled: false                # 本架构 DHCP 由主路由负责，AGH 不开 DHCP
+
+clients:
+  persistent: []
+  runtime_sources:
+    arp: true
+    rdns: true
+    dhcp: true
+    hosts: true
+
+log:
+  enabled: true
+  max_backups: 0
+  max_size: 100
+schema_version: 35

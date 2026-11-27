@@ -1,0 +1,23 @@
+services:
+  adguardhome:
+    container_name: adguardhome
+    image: adguard/adguardhome:latest
+    volumes:
+      - ./adguardhome/workdir:/opt/adguardhome/work
+      - ./adguardhome/confdir:/opt/adguardhome/conf
+    restart: always
+    network_mode: host
+
+  oxidns:
+    image: svenshi/oxidns:latest
+    container_name: oxidns
+    restart: always
+    network_mode: host
+    env_file:
+      - ./oxidns/.env
+    command: ["start", "-c", "/config/config.yaml", "-d", "/data"]
+    environment:
+      TZ: "Asia/Shanghai"
+    volumes:
+      - ./oxidns/config:/config
+      - ./oxidns/data:/data
